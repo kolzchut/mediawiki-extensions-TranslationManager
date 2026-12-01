@@ -16,7 +16,7 @@
  *   3. Creates a bot password for app id `TMIntegration` with grants
  *      `basic, highvolume, editpage, createeditmovepage`. If one already exists and
  *      --force-new-password is given, the secret is rotated.
- *   4. Prints the env vars the integration test needs.
+ *   4. Prints the env vars the integration test needs, the target language included.
  *
  * A rerun reuses the user, adds only missing groups and leaves an existing bot password alone,
  * unless --force-new-password asks for a new secret.
@@ -147,15 +147,16 @@ class SetupTranslationManagerIntegrationTestBot extends Maintenance {
 			);
 		}
 
+		// The language code fills $1 in the API URL; on the kz farm it is also the --wiki id.
+		$targetLang = $services->getContentLanguage()->getCode();
 		$this->output(
 			"\n=== Integration test env vars ===\n" .
 			"TRANSLATIONMANAGER_TEST_USER='{$userName}@{$appId}'\n" .
 			"TRANSLATIONMANAGER_TEST_PASSWORD='{$secret}'\n" .
 			"TRANSLATIONMANAGER_TEST_TARGET_WIKI='{$wikiId}'\n" .
-			"# Also set TRANSLATIONMANAGER_TEST_API_URL and TRANSLATIONMANAGER_TEST_TARGET_LANG\n" .
-			"# to match the target wiki, e.g.:\n" .
-			"#   TRANSLATIONMANAGER_TEST_API_URL='http://kz-main-nginx/w/\$1/api.php'\n" .
-			"#   TRANSLATIONMANAGER_TEST_TARGET_LANG='ar'\n"
+			"TRANSLATIONMANAGER_TEST_TARGET_LANG='{$targetLang}'\n" .
+			"# Also set TRANSLATIONMANAGER_TEST_API_URL; on the kz dev stack:\n" .
+			"#   TRANSLATIONMANAGER_TEST_API_URL='http://kz-main-nginx/w/\$1/api.php'\n"
 		);
 	}
 

@@ -100,7 +100,7 @@ $wgGrantPermissions['createeditmovepage']['edit-main'] = true;
 ```
 docker exec kz-main-mediawiki php \
   /var/www/html/extensions/WikiRights/TranslationManager/maintenance/setupIntegrationTestBot.php \
-  --wiki=ar --user=TMIntBotAR --force-new-password
+  --wiki=ar
 ```
 The script creates the user through core, so on the kz dev farm it lands in the shared `user` and
 `actor` tables on kz_he. It adds the user to the `editor`/`sysop`/`bot` groups, mints a bot password
@@ -109,12 +109,12 @@ mints a new secret only with `--force-new-password`. See the script header for w
 It runs only when `MW_ENVIRONMENT` is `development`, which the dev containers set, and refuses
 anywhere else, including when the variable is unset.
 
-**Env vars** that need to be set before invoking PHPUnit (copy the three the script prints,
-plus the two below for URL and language):
+**Env vars** that need to be set before invoking PHPUnit (copy the four the script prints,
+plus the API URL below, which reaches each wiki through the dev nginx at `/w/<lang>/api.php`):
 
 ```
-TRANSLATIONMANAGER_TEST_API_URL='http://kz-main-mediawiki/$1/api.php'
-TRANSLATIONMANAGER_TEST_USER='TestSysop@TMIntegration'
+TRANSLATIONMANAGER_TEST_API_URL='http://kz-main-nginx/w/$1/api.php'
+TRANSLATIONMANAGER_TEST_USER='TMIntBot kz ar@TMIntegration'
 TRANSLATIONMANAGER_TEST_PASSWORD='<bot password secret>'
 TRANSLATIONMANAGER_TEST_TARGET_LANG='ar'
 TRANSLATIONMANAGER_TEST_TARGET_WIKI='kz_ar'
