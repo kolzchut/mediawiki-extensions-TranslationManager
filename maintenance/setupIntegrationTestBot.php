@@ -8,15 +8,18 @@
  *     --wiki=<targetWikiId> [--user=<name>] [--app=<appId>] [--force-new-password]
  *
  * What it does:
- *   1. If the user does not exist on the target wiki, inserts a row into the local `user` table
- *      with a `user_id` that does not collide with any existing actor_user in the shared `actor`
- *      table — works around the kz dev setup where actor is shared but `user` is per-wiki and
- *      `createAndPromote.php` therefore fails with `CannotCreateActorException`.
+ *   1. Creates the user through core (`User::createNew`) unless it already exists. The name is
+ *      canonicalised first, so `TMIntBot_kz_ar` is stored and looked up as `TMIntBot kz ar`.
+ *      Every read goes to the primary, and core resolves the `user` and `actor` tables through
+ *      `$wgSharedTables`, so on the kz dev farm the user lands in the shared tables on kz_he.
  *   2. Adds the user to the `editor`, `sysop` and `bot` groups (idempotent).
  *   3. Creates a bot password for app id `TMIntegration` with grants
  *      `basic, highvolume, editpage, createeditmovepage`. If one already exists and
  *      --force-new-password is given, the secret is rotated.
  *   4. Prints the env vars the integration test needs.
+ *
+ * A rerun reuses the user, adds only missing groups and leaves an existing bot password alone,
+ * unless --force-new-password asks for a new secret.
  *
  * Not for production. This is a dev-only test fixture, so it refuses to run unless the
  * MW_ENVIRONMENT environment variable is exactly `development`. The dev containers set it
@@ -45,6 +48,9 @@ require_once "$IP/maintenance/Maintenance.php";
 use MediaWiki\Maintenance\Maintenance;
 use MediaWiki\MediaWikiServices;
 use MediaWiki\User\BotPassword;
+use MediaWiki\User\CentralId\CentralIdLookup;
+use MediaWiki\User\User;
+use Wikimedia\Rdbms\IDBAccessObject;
 
 // phpcs:ignore MediaWiki.Files.ClassMatchesFilename.NotMatch -- renaming the class or script is out of scope
 class SetupTranslationManagerIntegrationTestBot extends Maintenance {
@@ -71,40 +77,52 @@ class SetupTranslationManagerIntegrationTestBot extends Maintenance {
 		$services = MediaWikiServices::getInstance();
 		$userFactory = $services->getUserFactory();
 		$groupManager = $services->getUserGroupManager();
-		$db = $services->getConnectionProvider()->getPrimaryDatabase();
+		$wikiId = $services->getConnectionProvider()->getPrimaryDatabase()->getDomainID();
 
-		// 1. Ensure the user exists locally.
-		$user = $userFactory->newFromName( $userName );
-		if ( !$user ) {
+		// 1. Ensure the user exists. The name the option gives is not necessarily canonical
+		// (the default carries underscores), and core stores and looks up only the canonical
+		// form, so canonicalise it before anything reads or writes the user table.
+		$nameUser = $userFactory->newFromName( $userName );
+		if ( !$nameUser ) {
 			$this->fatalError( "Invalid username: $userName" );
 		}
-		if ( $user->getId() === 0 ) {
-			$this->output( "Creating user $userName on " . $db->getDomainID() . "\n" );
-			$this->insertUserAvoidingActorCollision( $db, $userName );
-			$user = $userFactory->newFromName( $userName );
-			if ( !$user || $user->getId() === 0 ) {
+		$userName = $nameUser->getName();
+
+		$user = $this->loadUserFromPrimary( $userName );
+		if ( $user ) {
+			$this->output( "Reusing existing user $userName (id={$user->getId()})\n" );
+		} else {
+			$this->output( "Creating user $userName for $wikiId\n" );
+			// Null when another process inserted the name first; the reload below finds it.
+			User::createNew( $userName );
+			$user = $this->loadUserFromPrimary( $userName );
+			if ( !$user ) {
 				$this->fatalError( "User creation failed for $userName" );
 			}
-		} else {
-			$this->output( "Reusing existing user $userName (id={$user->getId()})\n" );
+			$this->output( "  created with id={$user->getId()}\n" );
 		}
 
 		// 2. Ensure groups.
+		$groups = $groupManager->getUserGroups( $user, IDBAccessObject::READ_LATEST );
 		foreach ( [ 'editor', 'sysop', 'bot' ] as $group ) {
-			if ( !in_array( $group, $groupManager->getUserGroups( $user ), true ) ) {
-				$groupManager->addUserToGroup( $user, $group );
-				$this->output( "  added to group: $group\n" );
+			if ( in_array( $group, $groups, true ) ) {
+				continue;
 			}
+			if ( !$groupManager->addUserToGroup( $user, $group ) ) {
+				$this->fatalError( "Could not add $userName to group $group" );
+			}
+			$this->output( "  added to group: $group\n" );
 		}
 
 		// 3. Create or rotate the bot password.
-		$centralId = $services->getCentralIdLookupFactory()->getLookup()
-			->centralIdFromLocalUser( $user );
+		$centralId = $services->getCentralIdLookupFactory()->getLookup()->centralIdFromLocalUser(
+			$user, CentralIdLookup::AUDIENCE_RAW, IDBAccessObject::READ_LATEST
+		);
 		if ( $centralId === 0 ) {
 			$this->fatalError( "Could not resolve a central ID for $userName" );
 		}
 
-		$existing = BotPassword::newFromUser( $user, $appId );
+		$existing = BotPassword::newFromUser( $user, $appId, IDBAccessObject::READ_LATEST );
 		$shouldRotate = $existing === null || $this->hasOption( 'force-new-password' );
 		if ( !$shouldRotate ) {
 			$this->output(
@@ -129,7 +147,6 @@ class SetupTranslationManagerIntegrationTestBot extends Maintenance {
 			);
 		}
 
-		$wikiId = $db->getDomainID();
 		$this->output(
 			"\n=== Integration test env vars ===\n" .
 			"TRANSLATIONMANAGER_TEST_USER='{$userName}@{$appId}'\n" .
@@ -143,42 +160,22 @@ class SetupTranslationManagerIntegrationTestBot extends Maintenance {
 	}
 
 	/**
-	 * Insert a user row with a user_id that does not collide with any existing actor_user in
-	 * the shared `actor` table. Without this, MediaWiki tries to auto-assign a user_id that's
-	 * already taken in `actor` (shared) and fails with CannotCreateActorException.
+	 * Look the user up by canonical name on the primary, bypassing the replica and the
+	 * in-process user caches, so a row inserted moments ago is found.
 	 *
-	 * @param \Wikimedia\Rdbms\IDatabase $db Primary database connection
-	 * @param string $userName
+	 * @param string $userName Canonical user name
+	 * @return User|null The user, or null if no registered user has that name
 	 */
-	private function insertUserAvoidingActorCollision( $db, string $userName ): void {
-		$maxActorUser = (int)$db->newSelectQueryBuilder()
-			->select( 'MAX(actor_user)' )
-			->from( 'actor' )
-			->caller( __METHOD__ )->fetchField();
-		$maxLocalUser = (int)$db->newSelectQueryBuilder()
-			->select( 'MAX(user_id)' )
-			->from( 'user' )
-			->caller( __METHOD__ )->fetchField();
-		$newUserId = max( $maxActorUser, $maxLocalUser ) + 1;
-
-		$ts = $db->timestamp();
-		$db->newInsertQueryBuilder()->insertInto( 'user' )->row( [
-			'user_id' => $newUserId, 'user_name' => $userName, 'user_real_name' => '',
-			'user_email' => '', 'user_password' => '', 'user_newpassword' => '',
-			'user_email_authenticated' => null, 'user_email_token' => '',
-			'user_email_token_expires' => null, 'user_registration' => $ts,
-			'user_editcount' => 0, 'user_touched' => $ts, 'user_token' => '0',
-		] )->caller( __METHOD__ )->execute();
-
-		// The actor table is shared; insert only if our chosen user_id isn't already there.
-		$existingActor = $db->newSelectQueryBuilder()->select( 'actor_id' )
-			->from( 'actor' )->where( [ 'actor_name' => $userName ] )
-			->caller( __METHOD__ )->fetchField();
-		if ( !$existingActor ) {
-			$db->newInsertQueryBuilder()->insertInto( 'actor' )
-				->row( [ 'actor_user' => $newUserId, 'actor_name' => $userName ] )
-				->caller( __METHOD__ )->execute();
+	private function loadUserFromPrimary( string $userName ): ?User {
+		$services = MediaWikiServices::getInstance();
+		$identity = $services->getUserIdentityLookup()
+			->getUserIdentityByName( $userName, IDBAccessObject::READ_LATEST );
+		if ( !$identity || !$identity->isRegistered() ) {
+			return null;
 		}
+		$user = $services->getUserFactory()->newFromUserIdentity( $identity );
+		$user->load( IDBAccessObject::READ_LATEST );
+		return $user;
 	}
 }
 
