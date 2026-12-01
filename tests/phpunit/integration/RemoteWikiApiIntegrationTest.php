@@ -15,7 +15,7 @@ use TranslationManager\RemoteWikiApi;
  * End-to-end tests against a real target wiki. Opt-in via env vars; skipped otherwise.
  *
  * Required env vars:
- *   TRANSLATIONMANAGER_TEST_API_URL       e.g. http://kz-main-mediawiki/$1/api.php
+ *   TRANSLATIONMANAGER_TEST_API_URL       e.g. http://kz-main-nginx/w/$1/api.php
  *   TRANSLATIONMANAGER_TEST_USER          e.g. TestBot@TMIntegration
  *   TRANSLATIONMANAGER_TEST_PASSWORD      bot-password secret
  *   TRANSLATIONMANAGER_TEST_TARGET_LANG   language code used in $1 (e.g. 'ar')
